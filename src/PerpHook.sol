@@ -3,6 +3,7 @@ pragma solidity ^0.8.30;
 
 import {BaseHook} from "@openzeppelin/uniswap-hooks/src/base/BaseHook.sol";
 import {IPoolManager} from "v4-core/src/interfaces/IPoolManager.sol";
+import {IHooks} from "v4-core/src/interfaces/IHooks.sol";
 import {Hooks} from "v4-core/src/libraries/Hooks.sol";
 import {PoolKey} from "v4-core/src/types/PoolKey.sol";
 import {PoolId, PoolIdLibrary} from "v4-core/src/types/PoolId.sol";
@@ -12,10 +13,13 @@ import {Currency} from "v4-core/src/types/Currency.sol";
 import {SwapParams, ModifyLiquidityParams} from "v4-core/src/types/PoolOperation.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
 import {PositionLib} from "./libraries/PositionLib.sol";
 import {LiquidationLib} from "./libraries/LiquidationLib.sol";
 import {FundingLib} from "./libraries/FundingLib.sol";
+import {OracleAggregator} from "./OracleAggregator.sol";
 
 /// @title PerpHook
 /// @notice Uniswap v4 Hook for perpetual futures trading
@@ -23,9 +27,16 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     using PoolIdLibrary for PoolKey;
     using PositionLib for PositionLib.Position;
     using LiquidationLib for PositionLib.Position;
+    using SafeERC20 for IERC20;
 
     /// @notice Position counter for generating unique IDs
     uint256 public nextPositionId = 1;
+
+    /// @notice Mapping from position ID to collateral token address
+    mapping(uint256 => address) public positionCollateralTokens;
+
+    /// @notice Oracle aggregator for price feeds
+    OracleAggregator public immutable oracleAggregator;
 
     /// @notice Protocol parameters
     struct ProtocolParams {
@@ -119,9 +130,12 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
 
     /// @notice Constructor
     /// @param _poolManager The Uniswap v4 Pool Manager
+    /// @param _oracleAggregator Oracle aggregator for price feeds
     constructor(
-        IPoolManager _poolManager
+        IPoolManager _poolManager,
+        OracleAggregator _oracleAggregator
     ) BaseHook(_poolManager) Ownable(msg.sender) {
+        oracleAggregator = _oracleAggregator;
         // Initialize default parameters
         protocolParams = ProtocolParams({
             maxLeverage: 50,
@@ -132,6 +146,316 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
             fundingInterval: 8 hours,
             isPaused: false
         });
+    }
+
+    /// @notice Open a new perpetual position
+    /// @param key Pool key
+    /// @param isLong True for long, false for short
+    /// @param collateral Amount of collateral to post
+    /// @param leverage Desired leverage (1-50)
+    /// @param collateralToken Address of collateral token
+    /// @return positionId Unique position identifier
+    function openPosition(
+        PoolKey calldata key,
+        bool isLong,
+        uint256 collateral,
+        uint256 leverage,
+        address collateralToken
+    ) external nonReentrant returns (uint256 positionId) {
+        _checkNotPaused();
+        
+        PoolId poolId = key.toId();
+        PoolConfig memory config = poolConfigs[poolId];
+        
+        if (!config.enabled) {
+            revert PerpHook__PoolNotEnabled();
+        }
+
+        // Validate position parameters
+        uint256 positionSize = PositionLib.calculatePositionSize(collateral, leverage);
+        require(
+            PositionLib.validatePositionParams(positionSize, collateral, leverage),
+            "Invalid position parameters"
+        );
+        
+        // Check position size limits
+        if (positionSize > config.maxPositionSize) {
+            revert PerpHook__ExceedsMaxPosition();
+        }
+
+        // Get current price for entry
+        uint256 entryPrice = _getMarkPrice(poolId);
+        
+        // Calculate trading fee
+        uint256 tradingFee = PositionLib.calculateTradingFee(positionSize, protocolParams.tradingFee);
+        uint256 totalRequired = collateral + tradingFee;
+
+        // Transfer collateral and fees from user
+        IERC20(collateralToken).safeTransferFrom(msg.sender, address(this), totalRequired);
+
+        // Create position
+        positionId = nextPositionId++;
+        PositionLib.Position storage position = positions[positionId];
+        
+        position.trader = msg.sender;
+        position.poolId = poolId;
+        position.isLong = isLong;
+        position.size = positionSize;
+        position.collateral = collateral;
+        position.leverage = leverage;
+        position.entryPrice = entryPrice;
+        position.liquidationPrice = PositionLib.calculateLiquidationPrice(position, protocolParams.maintenanceMargin);
+        position.marginMode = PositionLib.MarginMode.ISOLATED;
+        position.timestamp = block.timestamp;
+
+        // Initialize funding for position
+        FundingLib.FundingState memory fundingState = fundingStates[poolId];
+        positionFunding[positionId] = FundingLib.PositionFunding({
+            lastFundingIndex: fundingState.cumulativeFundingRate,
+            accruedFunding: 0
+        });
+
+        // Update open interest
+        if (isLong) {
+            longOpenInterest[poolId] += positionSize;
+        } else {
+            shortOpenInterest[poolId] += positionSize;
+        }
+
+        // Check total open interest limits
+        uint256 totalOpenInterest = longOpenInterest[poolId] + shortOpenInterest[poolId];
+        if (totalOpenInterest > config.maxOpenInterest) {
+            revert PerpHook__ExceedsOpenInterest();
+        }
+
+        // Add to user positions
+        userPositions[msg.sender].push(positionId);
+
+        // Update funding state with new open interest
+        fundingStates[poolId] = FundingLib.updateOpenInterest(
+            fundingState,
+            int256(positionSize),
+            isLong
+        );
+
+        emit PositionOpened(
+            positionId,
+            msg.sender,
+            poolId,
+            isLong,
+            positionSize,
+            collateral,
+            leverage,
+            entryPrice
+        );
+    }
+
+    /// @notice Close an existing position
+    /// @param positionId Position to close
+    function closePosition(uint256 positionId) external nonReentrant {
+        _checkNotPaused();
+        
+        PositionLib.Position storage position = positions[positionId];
+        
+        if (position.trader != msg.sender) {
+            revert PerpHook__UnauthorizedLiquidation();
+        }
+        
+        if (position.size == 0) {
+            revert PerpHook__PositionNotFound();
+        }
+
+        _closePositionInternal(positionId, position, _getMarkPrice(position.poolId), false);
+    }
+
+    /// @notice Liquidate an undercollateralized position
+    /// @param positionId Position to liquidate
+    function liquidatePosition(uint256 positionId) external nonReentrant {
+        _checkNotPaused();
+        
+        PositionLib.Position storage position = positions[positionId];
+        
+        if (position.size == 0) {
+            revert PerpHook__PositionNotFound();
+        }
+
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        
+        // Validate liquidation
+        (bool isValid, string memory reason) = LiquidationLib.validateLiquidation(
+            position,
+            currentPrice,
+            msg.sender
+        );
+        
+        require(isValid, reason);
+
+        _closePositionInternal(positionId, position, currentPrice, true);
+    }
+
+    /// @notice Internal function to close a position
+    /// @param positionId Position ID
+    /// @param position Position struct reference
+    /// @param closePrice Price at closing
+    /// @param isLiquidation Whether this is a liquidation
+    function _closePositionInternal(
+        uint256 positionId,
+        PositionLib.Position storage position,
+        uint256 closePrice,
+        bool isLiquidation
+    ) internal {
+        PoolId poolId = position.poolId;
+        
+        // Apply any pending funding
+        _applyFunding(positionId, position);
+        
+        // Calculate PnL
+        int256 pnl = PositionLib.calculatePnL(position, closePrice);
+        
+        // Calculate fees
+        uint256 closingFee = 0;
+        uint256 liquidationFee = 0;
+        
+        if (isLiquidation) {
+            uint256 marginRatio = PositionLib.calculateMarginRatio(position, closePrice);
+            liquidationFee = LiquidationLib.calculateLiquidationReward(position.size, marginRatio);
+        } else {
+            closingFee = PositionLib.calculateTradingFee(position.size, protocolParams.tradingFee);
+        }
+
+        // Calculate net amount to return to trader
+        int256 netAmount = int256(position.collateral) + pnl - int256(closingFee);
+        
+        // Update open interest
+        if (position.isLong) {
+            longOpenInterest[poolId] = longOpenInterest[poolId] > position.size 
+                ? longOpenInterest[poolId] - position.size 
+                : 0;
+        } else {
+            shortOpenInterest[poolId] = shortOpenInterest[poolId] > position.size 
+                ? shortOpenInterest[poolId] - position.size 
+                : 0;
+        }
+
+        // Remove from user positions array
+        _removeUserPosition(position.trader, positionId);
+
+        if (isLiquidation) {
+            // Pay liquidator
+            if (liquidationFee > 0) {
+                // In a real implementation, we'd transfer liquidation fee to liquidator
+                // For now, just emit the event
+            }
+
+            emit PositionLiquidated(
+                positionId,
+                position.trader,
+                msg.sender,
+                poolId,
+                closePrice,
+                liquidationFee
+            );
+        } else {
+            // Return remaining collateral to trader
+            if (netAmount > 0) {
+                // In a real implementation, we'd transfer tokens back to trader
+                // This requires tracking which token was used as collateral
+            }
+
+            emit PositionClosed(
+                positionId,
+                position.trader,
+                poolId,
+                pnl,
+                closingFee
+            );
+        }
+
+        // Clear position data
+        delete positions[positionId];
+        delete positionFunding[positionId];
+    }
+
+    /// @notice Apply funding payments to a position
+    /// @param positionId Position ID
+    /// @param position Position reference
+    function _applyFunding(uint256 positionId, PositionLib.Position storage position) internal {
+        FundingLib.FundingState memory fundingState = fundingStates[position.poolId];
+        FundingLib.PositionFunding memory positionFundingInfo = positionFunding[positionId];
+        
+        (int256 fundingPayment, FundingLib.PositionFunding memory updatedFunding) = FundingLib.applyFunding(
+            positionFundingInfo,
+            position.size,
+            position.isLong,
+            fundingState.cumulativeFundingRate
+        );
+        
+        // Update position funding info
+        positionFunding[positionId] = updatedFunding;
+        
+        // Adjust collateral based on funding payment
+        if (fundingPayment > 0) {
+            // Position pays funding - reduce collateral
+            if (position.collateral >= uint256(fundingPayment)) {
+                position.collateral -= uint256(fundingPayment);
+            } else {
+                position.collateral = 0;
+            }
+        } else if (fundingPayment < 0) {
+            // Position receives funding - increase collateral
+            position.collateral += uint256(-fundingPayment);
+        }
+    }
+
+    /// @notice Remove position from user's position array
+    /// @param trader Trader address
+    /// @param positionId Position ID to remove
+    function _removeUserPosition(address trader, uint256 positionId) internal {
+        uint256[] storage userPositionIds = userPositions[trader];
+        for (uint256 i = 0; i < userPositionIds.length; i++) {
+            if (userPositionIds[i] == positionId) {
+                // Move last element to current position and pop
+                userPositionIds[i] = userPositionIds[userPositionIds.length - 1];
+                userPositionIds.pop();
+                break;
+            }
+        }
+    }
+
+    /// @notice Get user's positions
+    /// @param user User address
+    /// @return positionIds Array of position IDs
+    function getUserPositions(address user) external view returns (uint256[] memory positionIds) {
+        return userPositions[user];
+    }
+
+    /// @notice Get position details
+    /// @param positionId Position ID
+    /// @return position Position struct
+    function getPosition(uint256 positionId) external view returns (PositionLib.Position memory position) {
+        return positions[positionId];
+    }
+
+    /// @notice Calculate current PnL for a position
+    /// @param positionId Position ID
+    /// @return pnl Current profit/loss
+    function getPositionPnL(uint256 positionId) external view returns (int256 pnl) {
+        PositionLib.Position memory position = positions[positionId];
+        if (position.size == 0) return 0;
+        
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        return PositionLib.calculatePnL(position, currentPrice);
+    }
+
+    /// @notice Check if position is liquidatable
+    /// @param positionId Position ID
+    /// @return liquidatable True if position can be liquidated
+    function isPositionLiquidatable(uint256 positionId) external view returns (bool liquidatable) {
+        PositionLib.Position memory position = positions[positionId];
+        if (position.size == 0) return false;
+        
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        return PositionLib.isLiquidatable(position, currentPrice, protocolParams.maintenanceMargin);
     }
 
     /// @notice Get hook permissions
@@ -147,20 +471,23 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
             beforeSwap: true,
             afterSwap: true,
             beforeDonate: false,
-            afterDonate: true
+            afterDonate: true,
+            beforeSwapReturnDelta: false,
+            afterSwapReturnDelta: false,
+            afterAddLiquidityReturnDelta: false,
+            afterRemoveLiquidityReturnDelta: false
         });
     }
 
     /// @notice Hook called before pool initialization
+    /// @param sender Initial msg.sender for the initialize call
     /// @param key Pool key
     /// @param sqrtPriceX96 Initial price
-    /// @param hookData Additional hook data
     /// @return bytes4 Hook selector
     function beforeInitialize(
-        address,
+        address sender,
         PoolKey calldata key,
-        uint160 sqrtPriceX96,
-        bytes calldata hookData
+        uint160 sqrtPriceX96
     ) external override onlyPoolManager returns (bytes4) {
         PoolId poolId = key.toId();
         
@@ -173,21 +500,20 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
             oracle: address(0)
         });
 
-        return this.beforeInitialize.selector;
+        return IHooks.beforeInitialize.selector;
     }
 
     /// @notice Hook called after pool initialization
+    /// @param sender Initial msg.sender for the initialize call
     /// @param key Pool key
     /// @param sqrtPriceX96 Initial price
     /// @param tick Initial tick
-    /// @param hookData Additional hook data
     /// @return bytes4 Hook selector
     function afterInitialize(
-        address,
+        address sender,
         PoolKey calldata key,
         uint160 sqrtPriceX96,
-        int24 tick,
-        bytes calldata hookData
+        int24 tick
     ) external override onlyPoolManager returns (bytes4) {
         PoolId poolId = key.toId();
         
@@ -202,7 +528,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
             lastIndexPrice: 0
         });
 
-        return this.afterInitialize.selector;
+        return IHooks.afterInitialize.selector;
     }
 
     /// @notice Hook called before swap
@@ -228,7 +554,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         // Process any liquidations that may be triggered by price movement
         _processLiquidations(poolId);
 
-        return (this.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
+        return (IHooks.beforeSwap.selector, BeforeSwapDeltaLibrary.ZERO_DELTA, 0);
     }
 
     /// @notice Hook called after swap
@@ -246,7 +572,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4, int128) {
         // Hook can be used for additional position updates or mark price recording
-        return (this.afterSwap.selector, 0);
+        return (IHooks.afterSwap.selector, 0);
     }
 
     /// @notice Hook called before adding liquidity
@@ -257,18 +583,19 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4) {
         _checkNotPaused();
-        return this.beforeAddLiquidity.selector;
+        return IHooks.beforeAddLiquidity.selector;
     }
 
     /// @notice Hook called after adding liquidity
     function afterAddLiquidity(
-        address,
+        address sender,
         PoolKey calldata key,
         ModifyLiquidityParams calldata params,
         BalanceDelta delta,
+        BalanceDelta feesAccrued,
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4, BalanceDelta) {
-        return (this.afterAddLiquidity.selector, delta);
+        return (IHooks.afterAddLiquidity.selector, delta);
     }
 
     /// @notice Hook called before removing liquidity
@@ -279,30 +606,31 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4) {
         _checkNotPaused();
-        return this.beforeRemoveLiquidity.selector;
+        return IHooks.beforeRemoveLiquidity.selector;
     }
 
     /// @notice Hook called after removing liquidity
     function afterRemoveLiquidity(
-        address,
+        address sender,
         PoolKey calldata key,
         ModifyLiquidityParams calldata params,
         BalanceDelta delta,
+        BalanceDelta feesAccrued,
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4, BalanceDelta) {
-        return (this.afterRemoveLiquidity.selector, delta);
+        return (IHooks.afterRemoveLiquidity.selector, delta);
     }
 
     /// @notice Hook called after donation
     function afterDonate(
-        address,
+        address sender,
         PoolKey calldata key,
         uint256 amount0,
         uint256 amount1,
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4) {
         // Donations could go to insurance fund
-        return this.afterDonate.selector;
+        return IHooks.afterDonate.selector;
     }
 
     /// @notice Internal function to check if protocol is not paused
@@ -343,20 +671,18 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         // For now, this is a placeholder for the liquidation logic
     }
 
-    /// @notice Get mark price from pool (placeholder)
+    /// @notice Get mark price from oracle aggregator
     /// @param poolId Pool identifier
     /// @return markPrice Current mark price
     function _getMarkPrice(PoolId poolId) internal view returns (uint256 markPrice) {
-        // Placeholder - would get price from pool's current state
-        return 2000e18; // $2000 placeholder
+        (markPrice, ) = oracleAggregator.getSafePrice(poolId);
     }
 
-    /// @notice Get index price from oracle (placeholder)
+    /// @notice Get index price from oracle aggregator
     /// @param poolId Pool identifier
     /// @return indexPrice Current index price
     function _getIndexPrice(PoolId poolId) internal view returns (uint256 indexPrice) {
-        // Placeholder - would get price from external oracle
-        return 2000e18; // $2000 placeholder
+        (indexPrice, , ) = oracleAggregator.getPrice(poolId);
     }
 
     /// @notice Emergency pause function

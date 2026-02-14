@@ -184,7 +184,7 @@ library LiquidationLib {
     function calculateLiquidationPriority(
         PositionLib.Position memory position,
         uint256 currentPrice
-    ) internal pure returns (uint256 score) {
+    ) internal view returns (uint256 score) {
         uint256 marginRatio = PositionLib.calculateMarginRatio(position, currentPrice);
         
         // Lower margin ratio = higher priority
