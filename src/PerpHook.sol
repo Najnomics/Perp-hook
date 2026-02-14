@@ -765,4 +765,36 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     function updateParams(ProtocolParams calldata newParams) external onlyOwner {
         protocolParams = newParams;
     }
+
+    /// @notice Check all positions in a pool for liquidations (external callable)
+    /// @param poolId Pool identifier
+    /// @param maxCheck Maximum number of positions to check per call
+    function checkPositionsForLiquidation(PoolId poolId, uint256 maxCheck) external {
+        uint256 currentPrice = _getMarkPrice(poolId);
+        uint256 checked = 0;
+        
+        // Get total number of positions by checking userPositions for active users
+        for (uint256 positionId = 1; positionId < nextPositionId && checked < maxCheck; positionId++) {
+            PositionLib.Position memory position = positions[positionId];
+            
+            // Skip if position doesn't exist or is for different pool
+            if (position.size == 0 || position.poolId != poolId) {
+                continue;
+            }
+            
+            // Check if liquidatable and add to queue
+            if (PositionLib.isLiquidatable(position, currentPrice, protocolParams.maintenanceMargin)) {
+                _addToLiquidationQueue(poolId, positionId);
+            }
+            
+            checked++;
+        }
+    }
+
+    /// @notice Get liquidatable positions count for a pool
+    /// @param poolId Pool identifier
+    /// @return count Number of positions in liquidation queue
+    function getLiquidatablePositionsCount(PoolId poolId) external view returns (uint256 count) {
+        return liquidatablePositions[poolId].length;
+    }
 }
