@@ -367,9 +367,7 @@ contract OracleAggregator is Ownable {
     function _getChainlinkPrice(
         address oracleAddress
     ) internal view returns (uint256 price, uint256 timestamp, uint256 confidence) {
-        if (oracleAddress == address(0)) {
-            return (2000e18, block.timestamp, 5000); // 50% confidence for placeholder
-        }
+        require(oracleAddress != address(0), "OracleAggregator: Invalid oracle address");
         
         try IAggregatorV3Interface(oracleAddress).latestRoundData() returns (
             uint80, // roundId
