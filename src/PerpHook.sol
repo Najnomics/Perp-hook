@@ -208,6 +208,9 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         position.marginMode = PositionLib.MarginMode.ISOLATED;
         position.timestamp = block.timestamp;
 
+        // Store collateral token address for this position
+        positionCollateralTokens[positionId] = collateralToken;
+
         // Initialize funding for position
         FundingLib.FundingState memory fundingState = fundingStates[poolId];
         positionFunding[positionId] = FundingLib.PositionFunding({
