@@ -20,6 +20,9 @@ import {PositionLib} from "./libraries/PositionLib.sol";
 import {LiquidationLib} from "./libraries/LiquidationLib.sol";
 import {FundingLib} from "./libraries/FundingLib.sol";
 import {OracleAggregator} from "./OracleAggregator.sol";
+import {InsuranceFund} from "./InsuranceFund.sol";
+import {LiquidationEngine} from "./LiquidationEngine.sol";
+import {FundingRateCalculator} from "./FundingRateCalculator.sol";
 
 /// @title PerpHook
 /// @notice Uniswap v4 Hook for perpetual futures trading
@@ -37,6 +40,15 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
 
     /// @notice Oracle aggregator for price feeds
     OracleAggregator public immutable oracleAggregator;
+
+    /// @notice Insurance fund for liquidation coverage
+    InsuranceFund public immutable insuranceFund;
+
+    /// @notice Liquidation engine for automated liquidations
+    LiquidationEngine public liquidationEngine;
+
+    /// @notice Funding rate calculator for periodic funding
+    FundingRateCalculator public fundingCalculator;
 
     /// @notice Protocol parameters
     struct ProtocolParams {
@@ -118,6 +130,17 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         uint256 timestamp
     );
 
+    event InsuranceCoverageProvided(
+        uint256 indexed positionId,
+        uint256 shortfall,
+        uint256 covered
+    );
+
+    event InsuranceCoverageFailure(
+        uint256 indexed positionId,
+        uint256 shortfall
+    );
+
     /// @notice Errors
     error PerpHook__PoolNotEnabled();
     error PerpHook__ProtocolPaused();
@@ -133,9 +156,11 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     /// @param _oracleAggregator Oracle aggregator for price feeds
     constructor(
         IPoolManager _poolManager,
-        OracleAggregator _oracleAggregator
+        OracleAggregator _oracleAggregator,
+        InsuranceFund _insuranceFund
     ) BaseHook(_poolManager) Ownable(msg.sender) {
         oracleAggregator = _oracleAggregator;
+        insuranceFund = _insuranceFund;
         // Initialize default parameters
         protocolParams = ProtocolParams({
             maxLeverage: 50,
@@ -781,6 +806,41 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     /// @param newParams New protocol parameters
     function updateParams(ProtocolParams calldata newParams) external onlyOwner {
         protocolParams = newParams;
+    }
+
+    /// @notice Set liquidation engine address
+    /// @param _liquidationEngine Address of the liquidation engine
+    function setLiquidationEngine(address _liquidationEngine) external onlyOwner {
+        liquidationEngine = LiquidationEngine(_liquidationEngine);
+    }
+
+    /// @notice Set funding rate calculator address
+    /// @param _fundingCalculator Address of the funding rate calculator
+    function setFundingCalculator(address _fundingCalculator) external onlyOwner {
+        fundingCalculator = FundingRateCalculator(_fundingCalculator);
+    }
+
+    /// @notice Integrate with insurance fund for position coverage
+    /// @param positionId Position ID that was liquidated
+    /// @param shortfall Amount not covered by position collateral
+    function requestInsuranceCoverage(uint256 positionId, uint256 shortfall) internal {
+        if (address(insuranceFund) != address(0) && shortfall > 0) {
+            PositionLib.Position memory position = positions[positionId];
+            address collateralToken = positionCollateralTokens[positionId];
+            
+            try insuranceFund.cover(
+                collateralToken,
+                position.poolId,
+                shortfall,
+                address(this)
+            ) returns (uint256 covered) {
+                // Insurance fund provided coverage
+                emit InsuranceCoverageProvided(positionId, shortfall, covered);
+            } catch {
+                // Insurance fund couldn't cover - protocol loss
+                emit InsuranceCoverageFailure(positionId, shortfall);
+            }
+        }
     }
 
     /// @notice Check all positions in a pool for liquidations (external callable)
