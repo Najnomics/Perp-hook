@@ -723,7 +723,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         FundingLib.FundingState memory currentState = fundingStates[poolId];
         
         if (FundingLib.needsFundingUpdate(currentState.lastFundingTime)) {
-            // Get current prices (placeholder - would integrate with actual oracle)
+            // Get current prices from oracle aggregator
             uint256 markPrice = _getMarkPrice(poolId);
             uint256 indexPrice = _getIndexPrice(poolId);
             
@@ -929,4 +929,201 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         utilization = (totalOpenInterest * 10000) / config.maxOpenInterest;
         return utilization > 10000 ? 10000 : utilization;
     }
+
+    /// @notice Calculate position health ratio
+    /// @param positionId Position ID
+    /// @return healthRatio Health ratio (10000 = 100%, below maintenance threshold triggers liquidation)
+    function getPositionHealthRatio(uint256 positionId) external view returns (uint256 healthRatio) {
+        PositionLib.Position memory position = positions[positionId];
+        if (position.size == 0) return 0;
+        
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        int256 pnl = PositionLib.calculatePnL(position, currentPrice);
+        
+        // Effective collateral after PnL
+        int256 effectiveCollateral = int256(position.collateral) + pnl;
+        
+        if (effectiveCollateral <= 0) return 0;
+        
+        // Health ratio = effective collateral / maintenance requirement
+        uint256 maintenanceReq = (position.size * protocolParams.maintenanceMargin) / 10000;
+        healthRatio = (uint256(effectiveCollateral) * 10000) / maintenanceReq;
+        
+        return healthRatio;
+    }
+
+    /// @notice Get position margin ratio  
+    /// @param positionId Position ID
+    /// @return marginRatio Current margin ratio (basis points)
+    function getPositionMarginRatio(uint256 positionId) external view returns (uint256 marginRatio) {
+        PositionLib.Position memory position = positions[positionId];
+        if (position.size == 0) return 0;
+        
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        int256 pnl = PositionLib.calculatePnL(position, currentPrice);
+        int256 effectiveCollateral = int256(position.collateral) + pnl;
+        
+        if (effectiveCollateral <= 0) return 0;
+        
+        marginRatio = (uint256(effectiveCollateral) * 10000) / position.size;
+        return marginRatio;
+    }
+
+    /// @notice Calculate maximum position size for given collateral and leverage
+    /// @param collateral Collateral amount
+    /// @param leverage Desired leverage  
+    /// @param currentPrice Current asset price
+    /// @return maxSize Maximum position size
+    function calculateMaxPositionSize(
+        uint256 collateral,
+        uint256 leverage,
+        uint256 currentPrice
+    ) external view returns (uint256 maxSize) {
+        require(leverage > 0 && leverage <= protocolParams.maxLeverage, "Invalid leverage");
+        require(currentPrice > 0, "Invalid price");
+        
+        maxSize = (collateral * leverage * 1e18) / currentPrice;
+        return maxSize;
+    }
+
+    /// @notice Get all positions for a pool (paginated)
+    /// @param poolId Pool identifier
+    /// @param offset Starting index
+    /// @param limit Maximum number of positions to return
+    /// @return positionIds Array of position IDs
+    /// @return hasMore Whether there are more positions to fetch
+    function getPoolPositions(
+        PoolId poolId,
+        uint256 offset,
+        uint256 limit
+    ) external view returns (uint256[] memory positionIds, bool hasMore) {
+        uint256[] memory allPositions = new uint256[](limit);
+        uint256 count = 0;
+        uint256 currentIndex = 0;
+        
+        for (uint256 i = 1; i < nextPositionId && count < limit; i++) {
+            PositionLib.Position memory position = positions[i];
+            
+            if (position.poolId == poolId && position.size > 0) {
+                if (currentIndex >= offset) {
+                    allPositions[count] = i;
+                    count++;
+                }
+                currentIndex++;
+            }
+        }
+        
+        // Resize array to actual count
+        positionIds = new uint256[](count);
+        for (uint256 i = 0; i < count; i++) {
+            positionIds[i] = allPositions[i];
+        }
+        
+        // Check if there are more positions
+        hasMore = false;
+        for (uint256 i = offset + limit; i < nextPositionId; i++) {
+            if (positions[i].poolId == poolId && positions[i].size > 0) {
+                hasMore = true;
+                break;
+            }
+        }
+        
+        return (positionIds, hasMore);
+    }
+
+    /// @notice Get user positions count
+    /// @param user User address
+    /// @return count Number of active positions
+    function getUserPositionsCount(address user) external view returns (uint256 count) {
+        return userPositions[user].length;
+    }
+
+    /// @notice Get pool statistics
+    /// @param poolId Pool identifier
+    /// @return stats Pool statistics struct
+    function getPoolStats(PoolId poolId) external view returns (PoolStats memory stats) {
+        uint256 totalLongOI = 0;
+        uint256 totalShortOI = 0;
+        uint256 totalPositions = 0;
+        uint256 averageLeverage = 0;
+        uint256 totalCollateral = 0;
+        
+        for (uint256 i = 1; i < nextPositionId; i++) {
+            PositionLib.Position memory position = positions[i];
+            
+            if (position.poolId == poolId && position.size > 0) {
+                totalPositions++;
+                totalCollateral += position.collateral;
+                averageLeverage += position.leverage;
+                
+                if (position.isLong) {
+                    totalLongOI += position.size;
+                } else {
+                    totalShortOI += position.size;
+                }
+            }
+        }
+        
+        if (totalPositions > 0) {
+            averageLeverage = averageLeverage / totalPositions;
+        }
+        
+        PoolConfig memory config = poolConfigs[poolId];
+        uint256 utilization = config.maxOpenInterest > 0 ? 
+            ((totalLongOI + totalShortOI) * 10000) / config.maxOpenInterest : 0;
+            
+        stats = PoolStats({
+            totalLongOpenInterest: totalLongOI,
+            totalShortOpenInterest: totalShortOI,
+            totalPositions: totalPositions,
+            utilization: utilization,
+            averageLeverage: averageLeverage,
+            totalCollateral: totalCollateral,
+            lastUpdateTime: block.timestamp
+        });
+        
+        return stats;
+    }
+
+    /// @notice Struct for pool statistics
+    struct PoolStats {
+        uint256 totalLongOpenInterest;
+        uint256 totalShortOpenInterest;
+        uint256 totalPositions;
+        uint256 utilization;
+        uint256 averageLeverage;
+        uint256 totalCollateral;
+        uint256 lastUpdateTime;
+    }
+
+    /// @notice Configure pool with enhanced settings
+    /// @param poolId Pool identifier
+    /// @param config Pool configuration
+    function configurePool(PoolId poolId, PoolConfig memory config) external onlyOwner {
+        require(config.maxOpenInterest > 0, "Invalid max open interest");
+        require(config.maxPositionSize > 0, "Invalid max position size");
+        require(config.utilizationLimit <= 10000, "Invalid utilization limit");
+        require(config.oracle != address(0), "Invalid oracle address");
+        
+        poolConfigs[poolId] = config;
+        
+        emit PoolConfigured(poolId, config.enabled, config.maxOpenInterest);
+    }
+
+    /// @notice Emergency close position (admin only)
+    /// @param positionId Position ID to close
+    function emergencyClosePosition(uint256 positionId) external onlyOwner {
+        PositionLib.Position storage position = positions[positionId];
+        require(position.size > 0, "Position does not exist");
+        
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        _closePositionInternal(positionId, position, currentPrice, false);
+        
+        emit EmergencyPositionClosed(positionId, position.trader);
+    }
+
+    /// @notice Additional events for enhanced tracking
+    event PoolConfigured(PoolId indexed poolId, bool enabled, uint256 maxOpenInterest);
+    event EmergencyPositionClosed(uint256 indexed positionId, address indexed trader);
+    event LiquidityAdded(address indexed provider, PoolId indexed poolId, int256 liquidityDelta);
 }
