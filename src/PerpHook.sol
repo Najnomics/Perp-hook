@@ -141,6 +141,18 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         uint256 shortfall
     );
 
+    event LiquidityAdded(
+        address indexed provider,
+        PoolId indexed poolId,
+        int256 liquidityDelta
+    );
+
+    event LiquidityRemoved(
+        address indexed provider,
+        PoolId indexed poolId,
+        int256 liquidityDelta
+    );
+
     /// @notice Errors
     error PerpHook__PoolNotEnabled();
     error PerpHook__ProtocolPaused();
@@ -623,12 +635,31 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
 
     /// @notice Hook called before adding liquidity
     function beforeAddLiquidity(
-        address,
+        address sender,
         PoolKey calldata key,
         ModifyLiquidityParams calldata params,
         bytes calldata hookData
     ) external override onlyPoolManager returns (bytes4) {
         _checkNotPaused();
+        
+        PoolId poolId = key.toId();
+        PoolConfig memory config = poolConfigs[poolId];
+        
+        if (config.enabled) {
+            // Update funding rates when liquidity changes
+            _updateFundingRate(poolId);
+            
+            // Check pool utilization limits
+            uint256 currentUtilization = _calculatePoolUtilization(poolId);
+            require(
+                currentUtilization <= config.utilizationLimit,
+                "PerpHook: Pool utilization too high"
+            );
+            
+            // Emit liquidity event for tracking
+            emit LiquidityAdded(sender, poolId, params.liquidityDelta);
+        }
+        
         return IHooks.beforeAddLiquidity.selector;
     }
 
@@ -873,5 +904,29 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     /// @return count Number of positions in liquidation queue
     function getLiquidatablePositionsCount(PoolId poolId) external view returns (uint256 count) {
         return liquidatablePositions[poolId].length;
+    }
+
+    /// @notice Calculate pool utilization for risk management
+    /// @param poolId Pool identifier
+    /// @return utilization Pool utilization as percentage (basis points)
+    function _calculatePoolUtilization(PoolId poolId) internal view returns (uint256 utilization) {
+        // Get total liquidity from pool manager
+        // This is a simplified calculation - in reality would use pool state
+        
+        // Get total open interest for this pool
+        uint256 totalOpenInterest = 0;
+        for (uint256 i = 1; i < nextPositionId; i++) {
+            PositionLib.Position memory position = positions[i];
+            if (position.poolId == poolId && position.size > 0) {
+                totalOpenInterest += position.size;
+            }
+        }
+        
+        PoolConfig memory config = poolConfigs[poolId];
+        if (config.maxOpenInterest == 0) return 0;
+        
+        // Return utilization as basis points (10000 = 100%)
+        utilization = (totalOpenInterest * 10000) / config.maxOpenInterest;
+        return utilization > 10000 ? 10000 : utilization;
     }
 }
