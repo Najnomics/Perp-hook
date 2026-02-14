@@ -164,6 +164,11 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     ) external nonReentrant returns (uint256 positionId) {
         _checkNotPaused();
         
+        // Input validation
+        require(collateral > 0, "PerpHook: Zero collateral");
+        require(leverage >= 1 && leverage <= protocolParams.maxLeverage, "PerpHook: Invalid leverage");
+        require(collateralToken != address(0), "PerpHook: Invalid token");
+        
         PoolId poolId = key.toId();
         PoolConfig memory config = poolConfigs[poolId];
         
@@ -175,8 +180,11 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         uint256 positionSize = PositionLib.calculatePositionSize(collateral, leverage);
         require(
             PositionLib.validatePositionParams(positionSize, collateral, leverage),
-            "Invalid position parameters"
+            "PerpHook: Invalid position parameters"
         );
+        
+        // Validate minimum position size
+        require(positionSize >= 0.01 ether, "PerpHook: Position too small");
         
         // Check position size limits
         if (positionSize > config.maxPositionSize) {
@@ -185,6 +193,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
 
         // Get current price for entry
         uint256 entryPrice = _getMarkPrice(poolId);
+        require(entryPrice > 0, "PerpHook: Invalid price");
         
         // Calculate trading fee
         uint256 tradingFee = PositionLib.calculateTradingFee(positionSize, protocolParams.tradingFee);
