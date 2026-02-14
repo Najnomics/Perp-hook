@@ -267,6 +267,8 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     function closePosition(uint256 positionId) external nonReentrant {
         _checkNotPaused();
         
+        require(positionId > 0 && positionId < nextPositionId, "PerpHook: Invalid position ID");
+        
         PositionLib.Position storage position = positions[positionId];
         
         if (position.trader != msg.sender) {
@@ -277,13 +279,18 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
             revert PerpHook__PositionNotFound();
         }
 
-        _closePositionInternal(positionId, position, _getMarkPrice(position.poolId), false);
+        uint256 currentPrice = _getMarkPrice(position.poolId);
+        require(currentPrice > 0, "PerpHook: Invalid price");
+
+        _closePositionInternal(positionId, position, currentPrice, false);
     }
 
     /// @notice Liquidate an undercollateralized position
     /// @param positionId Position to liquidate
     function liquidatePosition(uint256 positionId) external nonReentrant {
         _checkNotPaused();
+        
+        require(positionId > 0 && positionId < nextPositionId, "PerpHook: Invalid position ID");
         
         PositionLib.Position storage position = positions[positionId];
         
@@ -292,6 +299,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         }
 
         uint256 currentPrice = _getMarkPrice(position.poolId);
+        require(currentPrice > 0, "PerpHook: Invalid price");
         
         // Validate liquidation
         (bool isValid, string memory reason) = LiquidationLib.validateLiquidation(
