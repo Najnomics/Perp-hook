@@ -346,8 +346,8 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         if (isLiquidation) {
             // Pay liquidator
             if (liquidationFee > 0) {
-                // In a real implementation, we'd transfer liquidation fee to liquidator
-                // For now, just emit the event
+                address collateralToken = positionCollateralTokens[positionId];
+                IERC20(collateralToken).safeTransfer(msg.sender, liquidationFee);
             }
 
             emit PositionLiquidated(
@@ -361,8 +361,8 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         } else {
             // Return remaining collateral to trader
             if (netAmount > 0) {
-                // In a real implementation, we'd transfer tokens back to trader
-                // This requires tracking which token was used as collateral
+                address collateralToken = positionCollateralTokens[positionId];
+                IERC20(collateralToken).safeTransfer(position.trader, uint256(netAmount));
             }
 
             emit PositionClosed(
@@ -377,6 +377,7 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         // Clear position data
         delete positions[positionId];
         delete positionFunding[positionId];
+        delete positionCollateralTokens[positionId];
     }
 
     /// @notice Apply funding payments to a position
