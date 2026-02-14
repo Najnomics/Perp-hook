@@ -670,9 +670,49 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
     /// @notice Internal function to process liquidations
     /// @param poolId Pool identifier  
     function _processLiquidations(PoolId poolId) internal {
-        // This would check for liquidatable positions and process them
-        // Implementation would iterate through positions and liquidate eligible ones
-        // For now, this is a placeholder for the liquidation logic
+        uint256[] memory queuedPositions = liquidatablePositions[poolId];
+        if (queuedPositions.length == 0) return;
+
+        uint256 currentPrice = _getMarkPrice(poolId);
+        uint256 processed = 0;
+        uint256 maxProcessed = 5; // Limit to 5 liquidations per swap to control gas
+
+        for (uint256 i = 0; i < queuedPositions.length && processed < maxProcessed; i++) {
+            uint256 positionId = queuedPositions[i];
+            
+            // Skip if position no longer exists
+            if (positions[positionId].size == 0) {
+                continue;
+            }
+
+            // Check if position is still liquidatable
+            if (PositionLib.isLiquidatable(positions[positionId], currentPrice, protocolParams.maintenanceMargin)) {
+                // Auto-liquidate position (protocol acts as liquidator)
+                try this.liquidatePosition(positionId) {
+                    processed++;
+                    // Remove from liquidation queue
+                    _removeFromLiquidationQueue(poolId, i);
+                } catch {
+                    // If liquidation fails, continue to next position
+                    continue;
+                }
+            } else {
+                // Position is no longer liquidatable, remove from queue
+                _removeFromLiquidationQueue(poolId, i);
+            }
+        }
+    }
+
+    /// @notice Remove position from liquidation queue
+    /// @param poolId Pool identifier
+    /// @param index Index of position to remove
+    function _removeFromLiquidationQueue(PoolId poolId, uint256 index) internal {
+        uint256[] storage queue = liquidatablePositions[poolId];
+        if (index >= queue.length) return;
+        
+        // Move last element to current position and pop
+        queue[index] = queue[queue.length - 1];
+        queue.pop();
     }
 
     /// @notice Get mark price from oracle aggregator
