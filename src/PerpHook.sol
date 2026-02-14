@@ -703,6 +703,20 @@ contract PerpHook is BaseHook, ReentrancyGuard, Ownable {
         }
     }
 
+    /// @notice Add position to liquidation queue
+    /// @param poolId Pool identifier
+    /// @param positionId Position ID to add
+    function _addToLiquidationQueue(PoolId poolId, uint256 positionId) internal {
+        uint256[] storage queue = liquidatablePositions[poolId];
+        
+        // Check if already in queue
+        for (uint256 i = 0; i < queue.length; i++) {
+            if (queue[i] == positionId) return;
+        }
+        
+        queue.push(positionId);
+    }
+
     /// @notice Remove position from liquidation queue
     /// @param poolId Pool identifier
     /// @param index Index of position to remove
